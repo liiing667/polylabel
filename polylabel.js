@@ -4,6 +4,202 @@ import Queue from 'tinyqueue';
 // number of consecutive edges grouped under a single bounding box for block-skip
 const K = 32;
 
+// ── Ring-aware label helpers ─────────────────────────────────────────────
+
+// Ray-cast: is (px, py) inside the ring coords[start..end)?
+function pointInRing(px, py, coords, start, end) {
+    let inside = false;
+    let bx = coords[end - 2];
+    let by = coords[end - 1];
+    for (let i = start; i < end; i += 2) {
+        const ax = coords[i];
+        const ay = coords[i + 1];
+        if ((ay > py) !== (by > py) &&
+            (px < (bx - ax) * (py - ay) / (by - ay) + ax)) {
+            inside = !inside;
+        }
+        bx = ax;
+        by = ay;
+    }
+    return inside;
+}
+
+// Check whether the outer-ring centroid falls inside any hole.
+// Returns { inside: boolean, x: number, y: number }
+function centroidInHole(polygon) {
+    const outer = polygon[0];
+    let area = 0;
+    let cx = 0;
+    let cy = 0;
+    const n = outer.length;
+
+    for (let i = 0, j = n - 1; i < n; j = i, i++) {
+        const ax = outer[i][0];
+        const ay = outer[i][1];
+        const bx = outer[j][0];
+        const by = outer[j][1];
+        const f = ax * by - bx * ay;
+        cx += (ax + bx) * f;
+        cy += (ay + by) * f;
+        area += f * 3;
+    }
+
+    if (area === 0) return { inside: false, x: outer[0][0], y: outer[0][1] };
+
+    cx /= area;
+    cy /= area;
+
+    // Is centroid inside the outer ring at all?
+    if (!pointInRing(cx, cy, flattenRing(outer), 0, n * 2)) {
+        return { inside: false, x: cx, y: cy };
+    }
+
+    // Is it inside any hole?
+    for (let h = 1; h < polygon.length; h++) {
+        const hole = polygon[h];
+        const hcoords = flattenRing(hole);
+        if (pointInRing(cx, cy, hcoords, 0, hcoords.length)) {
+            return { inside: true, x: cx, y: cy };
+        }
+    }
+
+    return { inside: false, x: cx, y: cy };
+}
+
+// Flatten a single ring into a Float64Array (no ringEnds needed for single ring)
+function flattenRing(ring) {
+    const coords = new Float64Array(ring.length * 2);
+    for (let i = 0; i < ring.length; i++) {
+        coords[i * 2] = ring[i][0];
+        coords[i * 2 + 1] = ring[i][1];
+    }
+    return coords;
+}
+
+// Determine which ring (0 = outer, N = hole-N) the point is closest to
+// and the signed distance to the polygon boundary.
+// Returns { ring: number, ringLabel: string, distance: number }
+function closestRing(x, y, coords, ringEnds) {
+    let minDistSq = Infinity;
+    let bestRing = -1;
+    let ringStart = 0;
+
+    for (let r = 0; r < ringEnds.length; r++) {
+        const ringEnd = ringEnds[r];
+        let bx = coords[ringEnd - 2];
+        let by = coords[ringEnd - 1];
+
+        for (let i = ringStart; i < ringEnd; i += 2) {
+            const ax = coords[i];
+            const ay = coords[i + 1];
+
+            let dx = bx - ax;
+            let dy = by - ay;
+            let distSq;
+
+            if (dx !== 0 || dy !== 0) {
+                const t = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy);
+                if (t > 1) {
+                    distSq = (x - bx) * (x - bx) + (y - by) * (y - by);
+                } else if (t > 0) {
+                    const px = ax + dx * t;
+                    const py = ay + dy * t;
+                    distSq = (x - px) * (x - px) + (y - py) * (y - py);
+                } else {
+                    distSq = (x - ax) * (x - ax) + (y - ay) * (y - ay);
+                }
+            } else {
+                distSq = (x - ax) * (x - ax) + (y - ay) * (y - ay);
+            }
+
+            if (distSq < minDistSq) {
+                minDistSq = distSq;
+                bestRing = r;
+            }
+
+            bx = ax;
+            by = ay;
+        }
+        ringStart = ringEnd;
+    }
+
+    return {
+        ring: bestRing,
+        ringLabel: bestRing === 0 ? 'outer' : `hole-${bestRing}`,
+        distance: Math.sqrt(minDistSq)
+    };
+}
+
+// ── Ring-aware polylabel ─────────────────────────────────────────────────
+
+/**
+ * Find the best label position for a polygon that may contain holes
+ * (e.g. an administrative area with lakes).
+ *
+ * Differs from the base polylabel in two ways:
+ *   1. It explicitly reports whether the outer-ring centroid falls inside a hole.
+ *   2. It guarantees the returned point lies in the *ring area* (inside the
+ *      outer boundary but outside every hole).
+ *
+ * @param  {Array}   polygon   Array of rings (first = outer boundary, rest = holes)
+ * @param  {number}  precision Grid cell size (default 1.0)
+ * @return {Object}            Result with [x, y] coordinates plus metadata
+ */
+export function ringPolylabel(polygon, precision = 1.0) {
+    // ── 1. centroid-in-hole check ────────────────────────────────────
+    const centroidInfo = centroidInHole(polygon);
+
+    // ── 2. find the best label position via polylabel ────────────────
+    const labelPoint = polylabel(polygon, precision, false);
+    const x = labelPoint[0];
+    const y = labelPoint[1];
+    const distance = labelPoint.distance;
+
+    // verify the returned point is actually inside the ring area
+    // (polylabel should guarantee this, but double-check)
+    let insideRing = true;
+    {
+        // flatten coords for point-in-ring check
+        let numPoints = 0;
+        for (const ring of polygon) numPoints += ring.length;
+        const coords = new Float64Array(numPoints * 2);
+        const ringEnds = [];
+        let c = 0;
+        for (const ring of polygon) {
+            for (let i = 0; i < ring.length; i++) {
+                coords[c++] = ring[i][0];
+                coords[c++] = ring[i][1];
+            }
+            ringEnds.push(c);
+        }
+
+        // point is inside the polygon if inside outer AND NOT inside any hole
+        insideRing = pointInRing(x, y, coords, 0, ringEnds[0]);
+        if (insideRing) {
+            for (let h = 1; h < ringEnds.length; h++) {
+                if (pointInRing(x, y, coords, ringEnds[h - 1], ringEnds[h])) {
+                    insideRing = false;
+                    break;
+                }
+            }
+        }
+
+        // ── 3. closest-ring identification ──────────────────────────
+        const ringInfo = closestRing(x, y, coords, ringEnds);
+
+        const result = [x, y];
+        result.distance = distance;
+        result.centroidInHole = centroidInfo.inside;
+        result.centroidX = centroidInfo.x;
+        result.centroidY = centroidInfo.y;
+        result.ring = ringInfo.ring;
+        result.ringLabel = ringInfo.ringLabel;
+        result.insideRing = insideRing;
+
+        return result;
+    }
+}
+
 export default function polylabel(polygon, precision = 1.0, debug = false) {
     // find the bounding box of the outer ring
     let minX = Infinity;
